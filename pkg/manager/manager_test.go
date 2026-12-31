@@ -2,7 +2,9 @@ package manager
 
 import (
 	"context"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -233,6 +235,7 @@ func TestStartStopsHealthServerWhenModeExits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	addr := ln.Addr().String()
 	port := ln.Addr().(*net.TCPAddr).Port
 	if err := ln.Close(); err != nil {
 		t.Fatal(err)
@@ -243,21 +246,47 @@ func TestStartStopsHealthServerWhenModeExits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	exitControlPlane := make(chan struct{})
 	manager := &Manager{
 		config:           config,
 		svcProcessor:     processor,
 		nodeLabelManager: noop.NewManager(),
 		modeWorker: func() worker.Worker {
-			return &shutdownTestWorker{start: func(context.Context) {}}
+			return &shutdownTestWorker{start: func(ctx context.Context) {
+				select {
+				case <-exitControlPlane:
+				case <-ctx.Done():
+				}
+			}}
 		},
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/healthz", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := &http.Transport{DisableKeepAlives: true}
 	done := make(chan error, 1)
 	go func() {
 		done <- manager.Start(ctx)
 	}()
+
+	if !assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		resp, err := transport.RoundTrip(req.Clone(ctx))
+		if !assert.NoError(c, err) {
+			return
+		}
+		defer resp.Body.Close()
+		assert.Equal(c, http.StatusOK, resp.StatusCode)
+		body, err := io.ReadAll(resp.Body)
+		assert.NoError(c, err)
+		assert.Equal(c, "OK", string(body))
+	}, 2*time.Second, 10*time.Millisecond, "health server did not become ready") {
+		return
+	}
+	close(exitControlPlane)
 
 	select {
 	case err := <-done:
@@ -269,5 +298,12 @@ func TestStartStopsHealthServerWhenModeExits(t *testing.T) {
 	}
 	if ctx.Err() != nil {
 		t.Fatal("Start relied on parent cancellation to stop the health server")
+	}
+	ln, err = net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("health listener was not released when Start returned: %v", err)
+	}
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
